@@ -56,10 +56,64 @@ impl<T: SnapshotView + ?Sized> SnapshotView for &T {
 
 /// Deterministic, serializable, zero-I/O in-memory store of relationship [`TupleKey`] values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TupleStoreRepr")]
 pub struct TupleStore {
     tuples: BTreeSet<TupleKey>,
     revision: Zookie,
     object_zookies: BTreeMap<ObjectRef, Zookie>,
+    #[serde(skip)]
+    by_object_relation: BTreeMap<ObjectRef, BTreeMap<RelationName, BTreeSet<SubjectRef>>>,
+}
+
+#[derive(Deserialize)]
+struct TupleStoreRepr {
+    tuples: BTreeSet<TupleKey>,
+    revision: Zookie,
+    object_zookies: BTreeMap<ObjectRef, Zookie>,
+}
+
+impl From<TupleStoreRepr> for TupleStore {
+    fn from(repr: TupleStoreRepr) -> Self {
+        let mut store = Self {
+            tuples: repr.tuples,
+            revision: repr.revision,
+            object_zookies: repr.object_zookies,
+            by_object_relation: BTreeMap::new(),
+        };
+        for tuple in &store.tuples {
+            index_insert(&mut store.by_object_relation, tuple);
+        }
+        store
+    }
+}
+
+fn index_insert(
+    index: &mut BTreeMap<ObjectRef, BTreeMap<RelationName, BTreeSet<SubjectRef>>>,
+    tuple: &TupleKey,
+) {
+    index
+        .entry(tuple.object.clone())
+        .or_default()
+        .entry(tuple.relation.clone())
+        .or_default()
+        .insert(tuple.subject.clone());
+}
+
+fn index_remove(
+    index: &mut BTreeMap<ObjectRef, BTreeMap<RelationName, BTreeSet<SubjectRef>>>,
+    tuple: &TupleKey,
+) {
+    if let Some(relations) = index.get_mut(&tuple.object) {
+        if let Some(subjects) = relations.get_mut(&tuple.relation) {
+            subjects.remove(&tuple.subject);
+            if subjects.is_empty() {
+                relations.remove(&tuple.relation);
+            }
+        }
+        if relations.is_empty() {
+            index.remove(&tuple.object);
+        }
+    }
 }
 
 impl TupleStore {
@@ -70,6 +124,7 @@ impl TupleStore {
             tuples: BTreeSet::new(),
             revision: Zookie::ZERO,
             object_zookies: BTreeMap::new(),
+            by_object_relation: BTreeMap::new(),
         }
     }
 
@@ -128,10 +183,12 @@ impl TupleStore {
 
         for tuple in effective_deletes {
             touched_objects.insert(tuple.object.clone());
+            index_remove(&mut self.by_object_relation, &tuple);
             self.tuples.remove(&tuple);
         }
         for tuple in effective_adds {
             touched_objects.insert(tuple.object.clone());
+            index_insert(&mut self.by_object_relation, &tuple);
             self.tuples.insert(tuple);
         }
 
@@ -171,20 +228,22 @@ impl TupleStore {
         &mut self,
         object: &ObjectRef,
     ) -> Result<(usize, Zookie), IdError> {
-        let targets: Vec<TupleKey> = self
-            .tuples
-            .iter()
-            .filter(|t| &t.object == object)
-            .cloned()
-            .collect();
-        let count = targets.len();
+        let count: usize = self
+            .by_object_relation
+            .get(object)
+            .map_or(0, |rels| rels.values().map(BTreeSet::len).sum());
         if count == 0 {
             return Ok((0, self.revision));
         }
 
         let next_rev = self.revision.next()?;
-        for tuple in targets {
-            self.tuples.remove(&tuple);
+        if let Some(rels) = self.by_object_relation.remove(object) {
+            for (relation, subjects) in rels {
+                for subject in subjects {
+                    let tuple = TupleKey::new(object.clone(), relation.clone(), subject);
+                    self.tuples.remove(&tuple);
+                }
+            }
         }
         self.revision = next_rev;
         self.object_zookies.insert(object.clone(), next_rev);
@@ -206,21 +265,19 @@ impl SnapshotView for TupleStore {
     }
 
     fn subjects_for(&self, object: &ObjectRef, relation: &RelationName) -> Vec<SubjectRef> {
-        self.tuples
-            .iter()
-            .filter(|t| &t.object == object && &t.relation == relation)
-            .map(|t| t.subject.clone())
-            .collect()
+        self.by_object_relation
+            .get(object)
+            .and_then(|rels| rels.get(relation))
+            .map(|subjects| subjects.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn objects_of_type(&self, object_type: &TypeName) -> Vec<ObjectRef> {
-        let mut out = Vec::new();
-        for tuple in &self.tuples {
-            if &tuple.object.ty == object_type && out.last() != Some(&tuple.object) {
-                out.push(tuple.object.clone());
-            }
-        }
-        out
+        self.by_object_relation
+            .keys()
+            .filter(|object| &object.ty == object_type)
+            .cloned()
+            .collect()
     }
 }
 
@@ -331,6 +388,155 @@ mod tests {
                 ObjectRef::parse("document:a").unwrap(),
                 ObjectRef::parse("document:z").unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn subjects_for_index_stays_in_sync_across_mutations_and_serde() {
+        let mut store = TupleStore::new();
+        let doc_a = ObjectRef::parse("document:a").unwrap();
+        let doc_b = ObjectRef::parse("document:b").unwrap();
+        let doc_type = TypeName::new("document").unwrap();
+        let viewer = RelationName::new("viewer").unwrap();
+        let editor = RelationName::new("editor").unwrap();
+
+        let alice = SubjectRef::direct("user", "alice").unwrap();
+        let bob = SubjectRef::direct("user", "bob").unwrap();
+        let carol = SubjectRef::direct("user", "carol").unwrap();
+
+        let alice_on_a = TupleKey::new(doc_a.clone(), viewer.clone(), alice.clone());
+        let bob_on_a = TupleKey::new(doc_a.clone(), viewer.clone(), bob.clone());
+        let carol_edits_a = TupleKey::new(doc_a.clone(), editor.clone(), carol.clone());
+        let alice_on_b = TupleKey::new(doc_b.clone(), viewer.clone(), alice.clone());
+
+        store
+            .write(
+                [alice_on_a.clone(), bob_on_a.clone(), alice_on_b.clone()],
+                [],
+            )
+            .unwrap();
+        // Duplicate insert must not introduce duplicate subjects.
+        store.add(alice_on_a.clone()).unwrap();
+        assert_eq!(
+            store.subjects_for(&doc_a, &viewer),
+            vec![alice.clone(), bob.clone()]
+        );
+
+        // Batch replace: remove alice on doc_a#viewer, add carol on doc_a#editor.
+        store.write([carol_edits_a.clone()], [alice_on_a]).unwrap();
+        assert_eq!(store.subjects_for(&doc_a, &viewer), vec![bob.clone()]);
+        assert_eq!(store.subjects_for(&doc_a, &editor), vec![carol.clone()]);
+
+        // Serialized JSON must keep the exact existing shape without the derived index.
+        let json_value: serde_json::Value = serde_json::to_value(&store).unwrap();
+        assert!(json_value.get("by_object_relation").is_none());
+        let round_tripped: TupleStore = serde_json::from_value(json_value).unwrap();
+        assert_eq!(store, round_tripped);
+        assert_eq!(
+            round_tripped.subjects_for(&doc_a, &viewer),
+            vec![bob.clone()]
+        );
+        assert_eq!(round_tripped.subjects_for(&doc_a, &editor), vec![carol]);
+        assert_eq!(round_tripped.subjects_for(&doc_b, &viewer), vec![alice]);
+
+        // Removing the last tuple for a relation prunes empty buckets so equality matches a
+        // freshly constructed store containing the same tuples.
+        store.delete(&carol_edits_a).unwrap();
+        assert_eq!(store.subjects_for(&doc_a, &editor), Vec::new());
+        let mut expected = TupleStore::new();
+        expected.write([bob_on_a.clone(), alice_on_b], []).unwrap();
+        expected.revision = store.revision();
+        expected.object_zookies = store.object_zookies.clone();
+        assert_eq!(store, expected);
+
+        // Zookie overflow during remove_all_for_object leaves both tuples and index intact.
+        let saved_rev = store.revision();
+        store.revision = Zookie::new(u64::MAX);
+        assert_eq!(
+            store.remove_all_for_object(&doc_a),
+            Err(IdError::ZookieOverflow {
+                current: Zookie::new(u64::MAX)
+            })
+        );
+        assert_eq!(store.subjects_for(&doc_a, &viewer), vec![bob]);
+        assert!(store.contains(&bob_on_a));
+        assert_eq!(
+            store.objects_of_type(&doc_type),
+            vec![doc_a.clone(), doc_b.clone()]
+        );
+
+        store.revision = saved_rev;
+        let (removed, _) = store.remove_all_for_object(&doc_a).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.subjects_for(&doc_a, &viewer), Vec::new());
+        assert_eq!(store.objects_of_type(&doc_type), vec![doc_b]);
+    }
+
+    #[test]
+    fn subjects_for_matches_linear_scan_at_scale() {
+        let mut store = TupleStore::new();
+        let parent = RelationName::new("parent").unwrap();
+        let member = RelationName::new("member").unwrap();
+        let viewer = RelationName::new("viewer").unwrap();
+        let missing_rel = RelationName::new("owner").unwrap();
+
+        let space = SubjectRef::direct("space", "1").unwrap();
+        let alice = SubjectRef::direct("user", "alice").unwrap();
+        let bob = SubjectRef::direct("user", "bob").unwrap();
+
+        let mut adds = Vec::with_capacity(18_004);
+        for i in 0..6_000_u32 {
+            let room = ObjectRef::from_parts("scope", i.to_string()).unwrap();
+            adds.push(TupleKey::new(room.clone(), parent.clone(), space.clone()));
+            adds.push(TupleKey::new(room.clone(), member.clone(), alice.clone()));
+            adds.push(TupleKey::new(room, viewer.clone(), bob.clone()));
+        }
+        let target = ObjectRef::from_parts("scope", "4242").unwrap();
+        adds.push(TupleKey::new(target.clone(), member.clone(), bob.clone()));
+        let removed_room = ObjectRef::from_parts("scope", "100").unwrap();
+        let removed_tuple = TupleKey::new(removed_room.clone(), member.clone(), alice.clone());
+        let replaced_room = ObjectRef::from_parts("scope", "200").unwrap();
+        let replaced_old = TupleKey::new(replaced_room.clone(), viewer.clone(), bob.clone());
+        let replaced_new = TupleKey::new(replaced_room.clone(), viewer.clone(), alice.clone());
+
+        store.write(adds, []).unwrap();
+        store
+            .write([replaced_new], [removed_tuple, replaced_old])
+            .unwrap();
+        assert_eq!(store.len(), 18_000);
+
+        let linear = |object: &ObjectRef, relation: &RelationName| -> Vec<SubjectRef> {
+            store
+                .tuples()
+                .iter()
+                .filter(|t| &t.object == object && &t.relation == relation)
+                .map(|t| t.subject.clone())
+                .collect()
+        };
+
+        let absent = ObjectRef::from_parts("scope", "999999").unwrap();
+        for (obj, rel) in [
+            (&target, &member),
+            (&removed_room, &member),
+            (&replaced_room, &viewer),
+            (&target, &missing_rel),
+            (&absent, &member),
+        ] {
+            assert_eq!(store.subjects_for(obj, rel), linear(obj, rel));
+        }
+        assert_eq!(store.subjects_for(&target, &member), vec![alice, bob]);
+
+        let start = std::time::Instant::now();
+        let mut hits = 0_usize;
+        for i in 0..20_000_u32 {
+            let room = ObjectRef::from_parts("scope", (i % 6_000).to_string()).unwrap();
+            hits += store.subjects_for(&room, &member).len();
+        }
+        assert!(hits > 19_000);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "20,000 indexed subjects_for lookups took {:?}",
+            start.elapsed()
         );
     }
 }
