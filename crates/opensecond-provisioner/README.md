@@ -1,6 +1,6 @@
 # `opensecond-provisioner`
 
-**Zero-I/O self-host provisioning.** Hardened cloud-init for a new OpenSecond server, the one-line install command for a machine you already have, DigitalOcean and Hetzner adapters over an HTTP transport you supply, and a rollback-first orchestrator that never leaves a failed build running on your bill.
+**Zero-I/O self-host and managed cloud VM provisioning.** Hardened cloud-init for a new OpenSecond server, the one-line install command for a machine you already have, a zero-open-ports managed cloud VM profile ([`CloudVmProfile`](src/cloud_vm.rs)), a deterministic display-sleep and VM hibernation state machine ([`VmSleepMachine`](src/sleep_machine.rs)), DigitalOcean and Hetzner adapters over an HTTP transport you supply, and a rollback-first orchestrator that never leaves a failed build running on your bill.
 
 ## Input → what happens → output
 
@@ -68,20 +68,91 @@ assert_eq!(failure.rollback, RollbackOutcome::Destroyed { server_id: server.serv
 
 In production, wrap your HTTP client in an `HttpTransport` and hand it to `DigitalOceanProvider::new(transport, ApiToken::new(token)?)` or `HetznerProvider::new(...)`. `with_base_url` points either one at a mock server or a proxy.
 
+## Managed cloud VM profile (`CloudVmProfile`)
+
+[`CloudVmProfile`](src/cloud_vm.rs) is a pure, provider-agnostic profile for a zero-open-ports managed cloud VM:
+
+- **Zero inbound public ports:** UFW defaults to deny incoming and emits zero `allow` rules; SSH is disabled and masked, with no `ssh_authorized_keys` and locked root login.
+- **Outbound-only relay uplink:** `wss://` endpoint with optional pinned relay public key, region hint, keepalive interval, and stream cap.
+- **One-time `stdin` claim bootstrap:** delivers the claim secret over `stdin`, an ephemeral root-only runtime file under `/run/` or `/var/run/` (deleted on exit), or a single-use `https://` endpoint piped straight to `stdin`. No reusable secret is baked into user data.
+- **Encrypted storage expectations:** supports `KmsManaged`, `Luks2WithKmsUnwrap`, and `Luks2LocalKeyfile` policies.
+- **Optional internal display sidecar:** virtual display and `Selkies` sidecar bound strictly to loopback TCP (`127.0.0.1`, `::1`, or `localhost` on unprivileged ports) or an internal Unix socket under `/run/opensecond/` or `/var/run/opensecond/`, authenticated via ephemeral relay-minted tokens.
+- **Optional metadata blocking:** blocks outbound requests to `169.254.169.254` by default.
+
+```rust
+use opensecond_provisioner::{
+    ClaimBootstrap, CloudVmProfile, DisplaySidecarConfig, RelayUplinkConfig, VolumeEncryption,
+};
+
+let profile = CloudVmProfile::new(
+    "cloud-vm-01",
+    RelayUplinkConfig::new("wss://relay.example.com/v1/uplink"),
+    ClaimBootstrap::stdin("claim-9f8e7d6c5b4a"),
+    VolumeEncryption::KmsManaged {
+        key_ref: "kms:region-a/key/01234567".to_owned(),
+        require_boot_verification: true,
+    },
+)
+.with_display_sidecar(DisplaySidecarConfig::loopback_tcp(8081));
+
+let user_data = profile.render_cloud_init()?;
+assert!(user_data.contains("ufw\", \"default\", \"deny\", \"incoming"));
+assert!(!user_data.contains("ufw\", \"allow"));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Sleep and hibernation state machine (`VmSleepMachine`)
+
+[`VmSleepMachine`](src/sleep_machine.rs) is a pure, deterministic state machine with states `Provisioning → Running ↔ DisplayAsleep → Hibernating → Hibernated → Waking → Running`, plus `Stopping → Destroyed`. It emits `SleepDisplay`, `SuspendVm`, `ResumeVm`, `KeepWarm`, and `EmitNotice` commands so callers execute all I/O at the edges (for example through [`VmPowerControl`](src/providers/mod.rs)).
+
+- **Display sleep (default 2 min):** pauses video encoding when zero viewers are attached while keeping compute and running tasks warm.
+- **VM hibernation (default 15 min true idle):** ignores passive background polls and never hibernates while an active task, live screen viewer, or scheduled pre-wake hold window is active.
+- **Pre-wake and knock-to-wake:** wakes early for scheduled jobs (`pre_wake_lead` default 60 s) and queues knocks that arrive mid-hibernation so suspension completes cleanly before resuming.
+
+```rust
+use std::time::Duration;
+use opensecond_provisioner::{
+    ActivityKind, VmCommand, VmEvent, VmSleepConfig, VmSleepMachine, VmState,
+};
+
+let mut vm = VmSleepMachine::running(VmSleepConfig::default(), Duration::ZERO)?;
+vm.handle(VmEvent::ActiveTaskStarted, Duration::from_secs(10))?;
+
+// Display sleeps at 2 min while compute stays warm for the active task.
+assert_eq!(
+    vm.handle(VmEvent::Tick, Duration::from_secs(120))?.current,
+    VmState::DisplayAsleep
+);
+assert_eq!(
+    vm.handle(VmEvent::Tick, Duration::from_secs(1200))?.current,
+    VmState::DisplayAsleep
+);
+
+// Passive polls never reset the idle timer once the task finishes.
+vm.handle(VmEvent::ActiveTaskFinished, Duration::from_secs(1200))?;
+vm.handle(VmEvent::Activity(ActivityKind::BackgroundPoll), Duration::from_secs(2000))?;
+let suspend = vm.handle(VmEvent::Tick, Duration::from_secs(2100))?;
+assert_eq!(suspend.current, VmState::Hibernating);
+assert!(suspend.commands.contains(&VmCommand::SuspendVm));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Module map
 
 | Step | File | What it holds |
 | --- | --- | --- |
-| 1 | [`src/error.rs`](src/error.rs) | `ValidationError`, `ProviderError` (with `is_transient`), `ProvisionError`, `TransportError`, `ProbeError` |
+| 1 | [`src/error.rs`](src/error.rs) | `ValidationError`, `VmSleepError`, `ProviderError` (with `is_transient`), `ProvisionError`, `TransportError`, `ProbeError` |
 | 2 | [`src/offer.rs`](src/offer.rs) | `ProviderKind`, `RegionOffer`, `SizeOffer` (prices in cents, per-region prices), `OfferCatalog::check` |
 | 3 | [`src/spec.rs`](src/spec.rs) | `ProvisionSpec`, `ServerId`, and the allow-lists for hostnames, SSH keys, join codes, and versions |
 | 4 | [`src/cloud_init.rs`](src/cloud_init.rs) | `render_cloud_init`, `render_generic_linux_command`, and the embedded `install-server.sh`, `setup-data-volume.sh`, and `bootstrap.sh` |
-| 5 | [`src/http.rs`](src/http.rs) | `HttpTransport`, `HttpRequest` (redacting `Debug`), `ApiToken`, `BaseUrl` |
-| 6 | [`src/providers/`](src/providers/mod.rs) | The `CloudProvider` trait, `DigitalOceanProvider` (`/v2`), and `HetznerProvider` (`/v1`) |
-| 7 | [`src/orchestrator.rs`](src/orchestrator.rs) | `ProvisionStage`, `ProvisionProgress`, `HealthProbe`, `Clock`, `OrchestratorConfig`, and `ProvisionOrchestrator` |
-| 8 | [`src/fake.rs`](src/fake.rs) | `MockTransport`, `FakeProvider`, `ScriptedProbe`, `FakeClock`, and `block_on` |
+| 5 | [`src/cloud_vm.rs`](src/cloud_vm.rs) | `CloudVmProfile`, `RelayUplinkConfig`, `ClaimBootstrap`, `DisplaySidecarConfig`, `VolumeEncryption`, `render_cloud_vm_cloud_init`, and `cloud-vm-bootstrap.sh` |
+| 6 | [`src/sleep_machine.rs`](src/sleep_machine.rs) | `VmSleepMachine`, `VmState`, `VmEvent`, `VmCommand`, `VmNotice`, `VmSleepConfig`, and `VmTransition` |
+| 7 | [`src/http.rs`](src/http.rs) | `HttpTransport`, `HttpRequest` (redacting `Debug`), `ApiToken`, `BaseUrl` |
+| 8 | [`src/providers/`](src/providers/mod.rs) | The `CloudProvider` and `VmPowerControl` traits, `DigitalOceanProvider` (`/v2`), and `HetznerProvider` (`/v1`) |
+| 9 | [`src/orchestrator.rs`](src/orchestrator.rs) | `ProvisionStage`, `ProvisionProgress`, `HealthProbe`, `Clock`, `OrchestratorConfig`, and `ProvisionOrchestrator` |
+| 10 | [`src/fake.rs`](src/fake.rs) | `MockTransport`, `FakeProvider`, `ScriptedProbe`, `FakeClock`, and `block_on` |
 
-Then [`examples/walkthrough.rs`](examples/walkthrough.rs) renders both outputs, reads a catalog through the mock transport, and prints every progress event of a healthy run, a rollback, and a rollback whose destroy call keeps failing.
+Then [`examples/walkthrough.rs`](examples/walkthrough.rs) renders both outputs, reads a catalog through the mock transport, prints every progress event of a healthy run, a rollback, and a failed destroy, and walks through a `CloudVmProfile` and `VmSleepMachine` trace.
 
 ## The rollback invariant
 

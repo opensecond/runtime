@@ -8,13 +8,17 @@
 //! ```
 #![allow(clippy::unwrap_used, reason = "an example stops on the first surprise")]
 
+use std::time::Duration;
+
 use opensecond_provisioner::fake::{
     FakeClock, FakeProvider, MockTransport, ScriptedProbe, block_on,
 };
 use opensecond_provisioner::{
-    ApiToken, CloudProvider as _, DigitalOceanProvider, GenericLinuxSpec, Method, ProbeStatus,
-    ProgressEvent, ProviderError, ProviderKind, ProvisionOrchestrator, ProvisionProgress,
-    ProvisionSpec, render_cloud_init, render_generic_linux_command,
+    ApiToken, ClaimBootstrap, CloudProvider as _, CloudVmProfile, DigitalOceanProvider,
+    DisplaySidecarConfig, GenericLinuxSpec, Method, ProbeStatus, ProgressEvent, ProviderError,
+    ProviderKind, ProvisionOrchestrator, ProvisionProgress, ProvisionSpec, RelayUplinkConfig,
+    VmEvent, VmSleepConfig, VmSleepMachine, VolumeEncryption, render_cloud_init,
+    render_generic_linux_command,
 };
 
 const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKksNuZqJe6Z/4Yvqo6HmHvmx80Tw+5mHEAKRbDx47Ey ops@example.com";
@@ -167,4 +171,48 @@ fn main() {
         failure.rollback.leaked_server().map(ToString::to_string),
         failure.rollback.needs_operator()
     );
+
+    println!("\n== 7. Zero-open-ports managed cloud VM profile ==");
+    let vm_profile = CloudVmProfile::new(
+        "cloud-vm-01",
+        RelayUplinkConfig::new("wss://relay.example.com/v1/uplink"),
+        ClaimBootstrap::stdin("claim-9f8e7d6c5b4a"),
+        VolumeEncryption::KmsManaged {
+            key_ref: "kms:region-a/key/01234567".to_owned(),
+            require_boot_verification: true,
+        },
+    )
+    .with_display_sidecar(DisplaySidecarConfig::loopback_tcp(8081));
+    let vm_yaml = vm_profile.render_cloud_init().unwrap();
+    let allow_count = vm_yaml
+        .lines()
+        .filter(|line| line.starts_with("  - [\"ufw\", \"allow\""))
+        .count();
+    println!(
+        "  {} bytes of user data, {} ufw allow rules",
+        vm_yaml.len(),
+        allow_count
+    );
+
+    println!("\n== 8. Sleep and hibernation state machine trace ==");
+    let mut vm = VmSleepMachine::running(VmSleepConfig::default(), Duration::ZERO).unwrap();
+    for (label, event, at) in [
+        ("start task", VmEvent::ActiveTaskStarted, 10),
+        ("tick @2m", VmEvent::Tick, 120),
+        ("tick @20m (guarded)", VmEvent::Tick, 1200),
+        ("finish task", VmEvent::ActiveTaskFinished, 1200),
+        ("tick @35m", VmEvent::Tick, 2100),
+        ("hibernated", VmEvent::HibernationCompleted, 2105),
+        ("knock-to-wake", VmEvent::KnockToWake, 2400),
+        ("woke", VmEvent::WakeCompleted, 2401),
+    ] {
+        let transition = vm.handle(event, Duration::from_secs(at)).unwrap();
+        println!(
+            "  t={at:>4}s {:<20} {} -> {} ({} cmds)",
+            label,
+            transition.previous,
+            transition.current,
+            transition.commands.len()
+        );
+    }
 }

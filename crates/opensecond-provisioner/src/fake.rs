@@ -15,7 +15,9 @@ use crate::error::{ProbeError, ProviderError, TransportError};
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method};
 use crate::offer::{Architecture, OfferCatalog, ProviderKind, RegionOffer, SizeOffer};
 use crate::orchestrator::{Clock, HealthProbe, ProbeStatus, ProbeTarget};
-use crate::providers::{CloudProvider, CreateServerRequest, ServerInfo, ServerStatus};
+use crate::providers::{
+    CloudProvider, CreateServerRequest, ServerInfo, ServerStatus, VmPowerControl,
+};
 use crate::spec::ServerId;
 
 /// The address [`FakeProvider`] assigns by default (from the RFC 5737 documentation range).
@@ -202,6 +204,10 @@ pub enum ProviderCall {
     Destroy(ServerId),
     /// `enable_backups`.
     EnableBackups(ServerId),
+    /// `suspend_server`.
+    Suspend(ServerId),
+    /// `resume_server`.
+    Resume(ServerId),
 }
 
 #[derive(Debug)]
@@ -211,6 +217,8 @@ struct FakeState {
     get: VecDeque<Result<ServerInfo, ProviderError>>,
     destroy: VecDeque<Result<(), ProviderError>>,
     backups: VecDeque<Result<(), ProviderError>>,
+    suspend: VecDeque<Result<(), ProviderError>>,
+    resume: VecDeque<Result<(), ProviderError>>,
     calls: Vec<ProviderCall>,
     user_data: Vec<String>,
 }
@@ -246,6 +254,8 @@ impl FakeProvider {
                 })]),
                 destroy: VecDeque::from([Ok(())]),
                 backups: VecDeque::from([Ok(())]),
+                suspend: VecDeque::from([Ok(())]),
+                resume: VecDeque::from([Ok(())]),
                 calls: Vec::new(),
                 user_data: Vec::new(),
             }),
@@ -298,6 +308,26 @@ impl FakeProvider {
         answers: impl IntoIterator<Item = Result<(), ProviderError>>,
     ) -> Self {
         lock(&self.state).backups = answers.into_iter().collect();
+        self
+    }
+
+    /// Replaces the `suspend_server` script with these answers, in order.
+    #[must_use]
+    pub fn with_suspends(
+        self,
+        answers: impl IntoIterator<Item = Result<(), ProviderError>>,
+    ) -> Self {
+        lock(&self.state).suspend = answers.into_iter().collect();
+        self
+    }
+
+    /// Replaces the `resume_server` script with these answers, in order.
+    #[must_use]
+    pub fn with_resumes(
+        self,
+        answers: impl IntoIterator<Item = Result<(), ProviderError>>,
+    ) -> Self {
+        lock(&self.state).resume = answers.into_iter().collect();
         self
     }
 
@@ -378,6 +408,26 @@ impl CloudProvider for FakeProvider {
         let mut state = lock(&self.state);
         state.calls.push(ProviderCall::EnableBackups(id.clone()));
         std::future::ready(next(&mut state.backups).unwrap_or_else(|| Err(unscripted())))
+    }
+}
+
+impl VmPowerControl for FakeProvider {
+    fn suspend_server(
+        &self,
+        id: &ServerId,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send {
+        let mut state = lock(&self.state);
+        state.calls.push(ProviderCall::Suspend(id.clone()));
+        std::future::ready(next(&mut state.suspend).unwrap_or_else(|| Err(unscripted())))
+    }
+
+    fn resume_server(
+        &self,
+        id: &ServerId,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send {
+        let mut state = lock(&self.state);
+        state.calls.push(ProviderCall::Resume(id.clone()));
+        std::future::ready(next(&mut state.resume).unwrap_or_else(|| Err(unscripted())))
     }
 }
 

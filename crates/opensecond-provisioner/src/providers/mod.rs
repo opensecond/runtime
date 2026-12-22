@@ -11,6 +11,7 @@ use std::net::Ipv4Addr;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::cloud_vm::CloudVmProfile;
 use crate::error::ProviderError;
 use crate::http::{ApiToken, BaseUrl, HttpRequest, HttpResponse, HttpTransport, Method};
 use crate::offer::{OfferCatalog, ProviderKind};
@@ -46,6 +47,22 @@ impl CreateServerRequest {
             name: spec.hostname.clone(),
             region: spec.region.clone(),
             size: spec.size.clone(),
+            user_data,
+        }
+    }
+
+    /// Takes the hostname from `profile` and combines it with caller-chosen placement and rendered
+    /// zero-open-ports user data.
+    pub fn from_cloud_vm(
+        profile: &CloudVmProfile,
+        region: impl Into<String>,
+        size: impl Into<String>,
+        user_data: String,
+    ) -> Self {
+        Self {
+            name: profile.hostname.clone(),
+            region: region.into(),
+            size: size.into(),
             user_data,
         }
     }
@@ -138,6 +155,23 @@ pub trait CloudProvider: Send + Sync {
 
     /// Turns on the provider's automatic backups for a server.
     fn enable_backups(
+        &self,
+        id: &ServerId,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
+}
+
+/// Optional suspend/resume power control used at the edge to execute
+/// [`VmCommand::SuspendVm`](crate::sleep_machine::VmCommand::SuspendVm) and
+/// [`VmCommand::ResumeVm`](crate::sleep_machine::VmCommand::ResumeVm).
+pub trait VmPowerControl: Send + Sync {
+    /// Suspends or snapshots a running VM to halt active compute billing.
+    fn suspend_server(
+        &self,
+        id: &ServerId,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
+
+    /// Resumes a suspended VM back into running compute.
+    fn resume_server(
         &self,
         id: &ServerId,
     ) -> impl Future<Output = Result<(), ProviderError>> + Send;
