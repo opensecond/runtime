@@ -23,6 +23,7 @@ Read the illustrated explainer on the OpenSecond explainer site: **[opensecond.g
 | [`opensecond-agent-turn`](crates/opensecond-agent-turn) | **Live** | Multi-agent turn routing: `active` / `listen` / `mention` participation modes, ordered `@mention` precedence and thread-guest invitations, per-`(scope, agent)` at-least-once read cursors with bounded unread delta slices, `per_channel` / `per_agent` / `task` session lanes, single-flight queuing, and a hop-limit loop guard | [opensecond.github.io/runtime/agent-turn/](https://opensecond.github.io/runtime/agent-turn/) |
 | [`opensecond-provisioner`](crates/opensecond-provisioner) | **Live** | Self-host provisioning: allow-listed specs, deterministic hardened cloud-init (keys-only SSH, UFW 22/80/443, unattended upgrades, LUKS2 data volume, Caddy TLS), a one-line generic Linux install command, DigitalOcean and Hetzner adapters over a pluggable HTTP transport, and a rollback-first orchestrator that destroys any server whose build fails | [opensecond.github.io/runtime/provisioner/](https://opensecond.github.io/runtime/provisioner/) |
 | [`opensecond-compute`](crates/opensecond-compute) | **Live** | Space-scoped compute routing: unified `TeamLead` / `TaskWorker` consumers, explicit `SpaceComputeGrant` filtering, cross-provider fallback chains, five-state quota hysteresis, quota-aware `SwarmMode` gating (`Single` / `NativeSwarm` / `MacroDag`), and secret-scrubbed cross-engine handoff directives | [opensecond.github.io/runtime/compute/](https://opensecond.github.io/runtime/compute/) |
+| [`opensecond-supervise`](crates/opensecond-supervise) | **Live** | Agent supervision: 7-state fenced work contracts, cycle-free depth-bounded `reports_to` trees rooted at human principals, parent-to-child budget slicing with exact integer soft/hard brakes, 1-hop escalation routing with safety-floor bypass, subtree-at-rest watchdogs, and calm-by-default visibility policy | — |
 | `opensecond-runtime-sealed` | Planned | End-to-end encrypted sessions and pairing (Noise and CPace) over the identities above | — |
 | `opensecond-runtime-relay` | Planned | Reaching a machine behind NAT through a relay that can't read what it carries | — |
 | `opensecond-runtime-acp` | Planned | Harness primitives for driving coding agents over the Agent Client Protocol | — |
@@ -73,6 +74,9 @@ cargo run -p opensecond-provisioner --example walkthrough
 
 # Trace Space compute grant isolation, hysteresis deadbands, cross-provider failover, swarm gating, and scrubbed handoffs
 cargo run -p opensecond-compute --example walkthrough
+
+# Trace fenced work contracts, supervision tree invariants, budget slicing/brakes, 1-hop escalations, watchdog scans, and calm visibility
+cargo run -p opensecond-supervise --example walkthrough
 
 # Read the API documentation
 cargo doc --workspace --all-features --no-deps --open
