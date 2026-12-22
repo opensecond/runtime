@@ -9,9 +9,12 @@ use std::time::Duration;
 
 use opensecond_provisioner::fake::{FakeClock, FakeProvider, ScriptedProbe, block_on};
 use opensecond_provisioner::{
-    GenericLinuxSpec, OrchestratorConfig, ProbeError, ProbeStatus, ProgressEvent, ProviderError,
-    ProviderKind, ProvisionOrchestrator, ProvisionSpec, ProvisionStage, RollbackOutcome,
-    ServerInfo, ServerStatus, TransportError, render_cloud_init, render_generic_linux_command,
+    ActivityKind, ClaimBootstrap, CloudVmProfile, DisplaySidecarConfig, GenericLinuxSpec,
+    OrchestratorConfig, ProbeError, ProbeStatus, ProgressEvent, ProviderError, ProviderKind,
+    ProvisionOrchestrator, ProvisionSpec, ProvisionStage, RelayUplinkConfig, RollbackOutcome,
+    ServerInfo, ServerStatus, SidecarBind, TransportError, ValidationError, VmCommand, VmEvent,
+    VmSleepConfig, VmSleepMachine, VmState, VolumeEncryption, render_cloud_init,
+    render_cloud_vm_cloud_init, render_generic_linux_command,
 };
 use proptest::prelude::*;
 
@@ -211,6 +214,121 @@ proptest! {
                 let last = events.last().unwrap();
                 let is_failed_event = matches!(last.event, ProgressEvent::Failed { .. });
                 prop_assert!(is_failed_event);
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_vm_profile_never_accepts_dangerous_chars_or_public_ports(
+        hostname in text(),
+        endpoint in text(),
+        claim_id in text(),
+        key_ref in text(),
+        ports in prop::collection::vec(any::<u16>(), 0..4),
+    ) {
+        let mut profile = CloudVmProfile::new(
+            hostname.clone(),
+            RelayUplinkConfig::new(endpoint.clone()),
+            ClaimBootstrap::stdin(claim_id.clone()),
+            VolumeEncryption::KmsManaged {
+                key_ref: key_ref.clone(),
+                require_boot_verification: true,
+            },
+        )
+        .with_display_sidecar(DisplaySidecarConfig {
+            bind: SidecarBind::LoopbackTcp {
+                host: "127.0.0.1".to_owned(),
+                port: 8081,
+            },
+            ..DisplaySidecarConfig::loopback_tcp(8081)
+        });
+        profile.public_inbound_ports = ports.clone();
+
+        if !ports.is_empty() {
+            let err = render_cloud_vm_cloud_init(&profile);
+            prop_assert!(err.is_err());
+            let mut only_port = CloudVmProfile::new(
+                "cloud-vm-01",
+                RelayUplinkConfig::new("wss://relay.example.com/v1/uplink"),
+                ClaimBootstrap::stdin("claim-9f8e7d6c5b4a"),
+                VolumeEncryption::Luks2LocalKeyfile,
+            );
+            only_port.public_inbound_ports = ports;
+            let is_unsafe_port = matches!(
+                only_port.validate(),
+                Err(ValidationError::UnsafePublicPort { .. })
+            );
+            prop_assert!(is_unsafe_port);
+        } else if render_cloud_vm_cloud_init(&profile).is_ok() {
+            for value in [&hostname, &endpoint, &claim_id, &key_ref] {
+                prop_assert!(!value.contains(DANGEROUS), "{value:?} was accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn sleep_machine_preserves_guards_transitions_and_determinism(
+        steps in prop::collection::vec((0u8..16, 0u64..1200), 1..48),
+        has_display in any::<bool>(),
+    ) {
+        let cfg = VmSleepConfig {
+            has_display,
+            ..VmSleepConfig::default()
+        };
+        let mut a = VmSleepMachine::new(cfg, Duration::ZERO).unwrap();
+        let mut b = VmSleepMachine::new(cfg, Duration::ZERO).unwrap();
+        let mut now = Duration::ZERO;
+
+        for (tag, delta_secs) in steps {
+            now = now.saturating_add(Duration::from_secs(delta_secs));
+            let event = match tag {
+                0 => VmEvent::Provisioned,
+                1 => VmEvent::Activity(ActivityKind::Mutating),
+                2 => VmEvent::Activity(ActivityKind::DisplayInteraction),
+                3 => VmEvent::Activity(ActivityKind::BackgroundPoll),
+                4 => VmEvent::Tick,
+                5 => VmEvent::DisplayIdleTimeout,
+                6 => VmEvent::TrueIdleTimeout,
+                7 => VmEvent::ScheduledPreWake { wake_for: None },
+                8 => VmEvent::ScheduledPreWake {
+                    wake_for: Some(now.saturating_add(Duration::from_secs(300))),
+                },
+                9 => VmEvent::KnockToWake,
+                10 => VmEvent::ActiveTaskStarted,
+                11 => VmEvent::ActiveTaskFinished,
+                12 => VmEvent::ViewerAttached,
+                13 => VmEvent::ViewerDetached,
+                14 => VmEvent::HibernationCompleted,
+                _ => match a.state() {
+                    VmState::Waking => VmEvent::WakeCompleted,
+                    VmState::Stopping => VmEvent::DestroyCompleted,
+                    _ => VmEvent::Shutdown,
+                },
+            };
+
+            let prev = a.state();
+            let res_a = a.handle(event, now);
+            let res_b = b.handle(event, now);
+            prop_assert_eq!(&res_a, &res_b);
+            prop_assert_eq!(a.state(), b.state());
+
+            if let Ok(tr) = res_a {
+                prop_assert_eq!(tr.previous, prev);
+                prop_assert_eq!(tr.current, a.state());
+                if prev != tr.current {
+                    prop_assert!(prev.can_transition_to(tr.current));
+                }
+                if a.active_tasks() > 0 || a.active_viewers() > 0 {
+                    prop_assert!(!tr.commands.contains(&VmCommand::SuspendVm));
+                }
+                if a.active_viewers() > 0 && tr.current != VmState::Stopping {
+                    prop_assert!(!tr.commands.contains(&VmCommand::SleepDisplay));
+                }
+                if prev == VmState::Destroyed {
+                    prop_assert!(false, "destroyed state must never accept events");
+                }
+            } else {
+                prop_assert_eq!(a.state(), prev);
             }
         }
     }

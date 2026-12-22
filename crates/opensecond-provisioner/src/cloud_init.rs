@@ -332,7 +332,7 @@ pub fn render_generic_linux_command(spec: &GenericLinuxSpec) -> Result<String, P
 
 /// A YAML double-quoted scalar. Inputs are allow-listed before they get here; escaping `\`, `"`,
 /// and control characters anyway keeps the renderer safe on its own.
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
@@ -350,16 +350,16 @@ fn quote(value: &str) -> String {
 
 /// A line-oriented YAML writer for the handful of shapes cloud-init needs.
 #[derive(Debug, Default)]
-struct Doc(String);
+pub(crate) struct Doc(String);
 
 impl Doc {
-    fn line(&mut self, line: impl AsRef<str>) {
+    pub(crate) fn line(&mut self, line: impl AsRef<str>) {
         self.0.push_str(line.as_ref());
         self.0.push('\n');
     }
 
     /// One `write_files` entry with `content` as a literal block.
-    fn file(&mut self, path: &str, permissions: &str, content: &str) {
+    pub(crate) fn file(&mut self, path: &str, permissions: &str, content: &str) {
         self.line(format!("  - path: {}", quote(path)));
         self.line("    owner: \"root:root\"");
         self.line(format!("    permissions: {}", quote(permissions)));
@@ -374,12 +374,12 @@ impl Doc {
     }
 
     /// One `runcmd` entry in exec form (no shell parses it).
-    fn command(&mut self, argv: &[&str]) {
+    pub(crate) fn command(&mut self, argv: &[&str]) {
         let words: Vec<String> = argv.iter().map(|word| quote(word)).collect();
         self.line(format!("  - [{}]", words.join(", ")));
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         self.0
     }
 }

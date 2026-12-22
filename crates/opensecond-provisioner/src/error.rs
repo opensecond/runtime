@@ -5,9 +5,12 @@
 
 use crate::offer::ProviderKind;
 use crate::orchestrator::ProvisionStage;
+use crate::sleep_machine::VmState;
 
 /// Why a [`ProvisionSpec`](crate::spec::ProvisionSpec), a
-/// [`GenericLinuxSpec`](crate::cloud_init::GenericLinuxSpec), or a provider setting was rejected.
+/// [`GenericLinuxSpec`](crate::cloud_init::GenericLinuxSpec), a
+/// [`CloudVmProfile`](crate::cloud_vm::CloudVmProfile), a
+/// [`VmSleepConfig`](crate::sleep_machine::VmSleepConfig), or a provider setting was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ValidationError {
@@ -117,6 +120,85 @@ pub enum ValidationError {
         size: usize,
         /// Limit in bytes.
         max: usize,
+    },
+    /// A zero-open-ports cloud VM profile requested an inbound public port.
+    #[error("public inbound port {port} is not allowed on a zero-open-ports cloud VM")]
+    UnsafePublicPort {
+        /// The rejected public port number.
+        port: u16,
+    },
+    /// A display sidecar bind address would expose the stream beyond localhost or an internal socket.
+    #[error("display sidecar bind is unsafe: {reason}")]
+    UnsafeSidecarBind {
+        /// Which rule the bind address broke.
+        reason: &'static str,
+    },
+    /// The one-time bootstrap claim configuration is missing or unsafe.
+    #[error("invalid bootstrap claim configuration: {reason}")]
+    InvalidClaimConfig {
+        /// Which rule the claim configuration broke.
+        reason: &'static str,
+    },
+    /// The outbound relay uplink configuration is missing or unsafe.
+    #[error("invalid relay uplink configuration: {reason}")]
+    InvalidRelayUplink {
+        /// Which rule the relay uplink broke.
+        reason: &'static str,
+    },
+    /// The encrypted volume policy is incomplete or invalid.
+    #[error("invalid volume encryption policy: {reason}")]
+    InvalidEncryptionPolicy {
+        /// Which rule the encryption policy broke.
+        reason: &'static str,
+    },
+    /// The display sidecar parameters are out of range or malformed.
+    #[error("invalid display sidecar configuration: {reason}")]
+    InvalidDisplayConfig {
+        /// Which rule the display configuration broke.
+        reason: &'static str,
+    },
+    /// The VM sleep timeout configuration is inconsistent.
+    #[error("invalid VM sleep configuration: {reason}")]
+    InvalidSleepConfig {
+        /// Which rule the sleep configuration broke.
+        reason: &'static str,
+    },
+}
+
+/// Why a [`VmSleepMachine`](crate::sleep_machine::VmSleepMachine) rejected an event.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum VmSleepError {
+    /// No event may be applied after the VM reaches [`VmState::Destroyed`].
+    #[error("VM is already destroyed")]
+    AlreadyDestroyed,
+    /// The event is not valid from the machine's current state.
+    #[error("event `{event}` is not valid while VM is in state `{state}`")]
+    InvalidTransition {
+        /// The current VM state.
+        state: VmState,
+        /// Stable name of the rejected event.
+        event: &'static str,
+    },
+    /// The caller passed a timestamp earlier than the previous event timestamp.
+    #[error("clock moved backwards from {previous_ms} ms to {now_ms} ms")]
+    ClockRegression {
+        /// Previously observed timestamp in milliseconds.
+        previous_ms: u64,
+        /// Rejected timestamp in milliseconds.
+        now_ms: u64,
+    },
+    /// A finish or detach event arrived when the matching counter was already zero.
+    #[error("cannot decrement `{counter}` below zero")]
+    CounterUnderflow {
+        /// Name of the active counter.
+        counter: &'static str,
+    },
+    /// A start or attach event would overflow the active counter.
+    #[error("counter `{counter}` overflowed")]
+    CounterOverflow {
+        /// Name of the active counter.
+        counter: &'static str,
     },
 }
 
