@@ -1,0 +1,28 @@
+[package]
+name = "opensecond-screen"
+description = "Zero-I/O live-screen session management and Selkies signaling policy: loopback/Unix endpoint validation, short-lived single-use viewer tokens with constant-time MAC verification, single-controller owner preemption, and bounded WebRTC signaling contracts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

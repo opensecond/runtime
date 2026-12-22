@@ -663,6 +663,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opensecond-screen"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "opensecond-supervise"
 version = "0.1.0"
 dependencies = [
