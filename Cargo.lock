@@ -663,6 +663,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opensecond-supervise"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "opensecond-vault"
 version = "0.1.0"
 dependencies = [

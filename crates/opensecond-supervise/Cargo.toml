@@ -1,0 +1,25 @@
+[package]
+name = "opensecond-supervise"
+description = "Zero-I/O agent supervision: 7-state fenced work contracts, cycle-free reports_to trees, parent-to-child budget slicing and brakes, 1-hop escalation routing, subtree-at-rest watchdogs, and calm-by-default visibility policy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
