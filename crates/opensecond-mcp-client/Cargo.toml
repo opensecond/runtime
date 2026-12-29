@@ -1,0 +1,23 @@
+[package]
+name = "opensecond-mcp-client"
+description = "Zero-I/O Streamable HTTP MCP (JSON-RPC 2.0) client primitives: session handshake framing, dual JSON and SSE event-stream decoding, secret-redacted NAME=TOKEN parsing, and typed tool-result extraction over a pluggable HTTP transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

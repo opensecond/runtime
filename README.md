@@ -25,6 +25,9 @@ Read the illustrated explainer on the OpenSecond explainer site: **[opensecond.g
 | [`opensecond-compute`](crates/opensecond-compute) | **Live** | Space-scoped compute routing: unified `TeamLead` / `TaskWorker` consumers, explicit `SpaceComputeGrant` filtering, cross-provider fallback chains, five-state quota hysteresis, quota-aware `SwarmMode` gating (`Single` / `NativeSwarm` / `MacroDag`), and secret-scrubbed cross-engine handoff directives | [opensecond.github.io/runtime/compute/](https://opensecond.github.io/runtime/compute/) |
 | [`opensecond-supervise`](crates/opensecond-supervise) | **Live** | Agent supervision: 7-state fenced work contracts, cycle-free depth-bounded `reports_to` trees rooted at human principals, parent-to-child budget slicing with exact integer soft/hard brakes, 1-hop escalation routing with safety-floor bypass, subtree-at-rest watchdogs, and calm-by-default visibility policy | — |
 | [`opensecond-screen`](crates/opensecond-screen) | **Live** | Live-screen session policy: local-only loopback/Unix `Selkies` endpoint validation, short-lived single-use viewer tokens with constant-time `HMAC-SHA256` verification and bounded replay tracking, single-controller input arbitration with immediate human-owner preemption, and bounded `WebRTC` signaling contracts | — |
+| [`opensecond-model-gateway`](crates/opensecond-model-gateway) | **Live** | Model provider gateway: Anthropic Messages ↔ OpenAI Chat Completions request/reply/SSE stream translation, zeroized API keys & SHA-256 fingerprints, constant-time bridge tokens, environment synthesis, and transport-agnostic `/v1/models` health probing | — |
+| [`opensecond-push`](crates/opensecond-push) | **Live** | Mobile push delivery: APNs HTTP/2 alert & Live Activity codecs, FCM v1 OAuth2 token exchange & message codecs, redacted PKCS #8 PEM / Google service-account credential parsers, explicit-timestamp JWT caching, and `Delivered`/`Gone`/`Failed` classification | — |
+| [`opensecond-mcp-client`](crates/opensecond-mcp-client) | **Live** | Streamable HTTP MCP client: JSON-RPC 2.0 `initialize`/`notifications/initialized`/`tools/call` framing, dual `application/json` & `text/event-stream` SSE decoding, `Mcp-Session-Id` expiry re-init, secret-redacted `NAME=TOKEN` parsing, and typed tool-result extraction | — |
 | `opensecond-runtime-sealed` | Planned | End-to-end encrypted sessions and pairing (Noise and CPace) over the identities above | — |
 | `opensecond-runtime-relay` | Planned | Reaching a machine behind NAT through a relay that can't read what it carries | — |
 | `opensecond-runtime-acp` | Planned | Harness primitives for driving coding agents over the Agent Client Protocol | — |
@@ -81,6 +84,15 @@ cargo run -p opensecond-supervise --example walkthrough
 
 # Trace display endpoint policy, ephemeral viewer token redemption/replay/revocation, bounded Selkies signaling, owner preemption, and idle-display sleep handoff
 cargo run -p opensecond-screen --example walkthrough
+
+# Trace provider validation, SHA-256 key fingerprints, env synthesis, mock /v1/models probing, and Anthropic <-> OpenAI request/SSE translation
+cargo run -p opensecond-model-gateway --example walkthrough
+
+# Trace PEM/service-account credential parsing, APNs JWT + alert + Live Activity framing, FCM OAuth2 + v1 messaging, and Delivered/Gone/Failed classification
+cargo run -p opensecond-push --example walkthrough
+
+# Trace redacted NAME=TOKEN parsing, MCP Streamable HTTP handshake, JSON and SSE tool calls, 404 session re-init, and isError refusals
+cargo run -p opensecond-mcp-client --example walkthrough
 
 # Read the API documentation
 cargo doc --workspace --all-features --no-deps --open

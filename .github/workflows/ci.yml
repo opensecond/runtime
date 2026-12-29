@@ -43,6 +43,9 @@ jobs:
       - run: cargo run -p opensecond-compute --example walkthrough --locked
       - run: cargo run -p opensecond-supervise --example walkthrough --locked
       - run: cargo run -p opensecond-screen --example walkthrough --locked
+      - run: cargo run -p opensecond-model-gateway --example walkthrough --locked
+      - run: cargo run -p opensecond-push --example walkthrough --locked
+      - run: cargo run -p opensecond-mcp-client --example walkthrough --locked
 
   msrv:
     name: Minimum Rust (1.88)
