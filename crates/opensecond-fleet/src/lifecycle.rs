@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{AdmissionState, HysteresisThresholds, evaluate_admission};
+use crate::admission::{
+    AdmissionState, HysteresisThresholds, MemoryPressureGate, MemoryPressureStatus,
+    evaluate_admission,
+};
+use crate::capabilities::{CapabilityProbe, CapabilitySnapshot};
 use crate::error::{ConfigError, LifecycleError};
 use crate::id::{CapabilityTag, NodeId, WorkloadId};
 use crate::phi::{Liveness, PhiConfig, PhiDetector};
@@ -127,6 +131,14 @@ pub enum FleetEvent {
 pub struct NodeRecord {
     node_id: NodeId,
     capabilities: BTreeSet<CapabilityTag>,
+    #[serde(default)]
+    static_capabilities: BTreeSet<CapabilityTag>,
+    #[serde(default)]
+    capability_snapshot: CapabilitySnapshot,
+    #[serde(default)]
+    never_capabilities: BTreeSet<CapabilityTag>,
+    #[serde(default)]
+    memory_pressure_gate: MemoryPressureGate,
     state: NodeState,
     admin_mode: AdminMode,
     phi: PhiDetector,
@@ -155,7 +167,11 @@ impl NodeRecord {
         let ewma = EwmaMetrics::new(ewma_alpha)?;
         Ok(Self {
             node_id,
+            static_capabilities: capabilities.clone(),
             capabilities,
+            capability_snapshot: CapabilitySnapshot::new(),
+            never_capabilities: BTreeSet::new(),
+            memory_pressure_gate: MemoryPressureGate::default(),
             state: NodeState::Joining,
             admin_mode: AdminMode::Active,
             phi,
@@ -186,7 +202,11 @@ impl NodeRecord {
         let ewma = EwmaMetrics::new(ewma_alpha)?;
         Ok(Self {
             node_id,
+            static_capabilities: capabilities.clone(),
             capabilities,
+            capability_snapshot: CapabilitySnapshot::new(),
+            never_capabilities: BTreeSet::new(),
+            memory_pressure_gate: MemoryPressureGate::default(),
             state: NodeState::Joining,
             admin_mode: AdminMode::Active,
             phi,
@@ -210,9 +230,65 @@ impl NodeRecord {
         &self.capabilities
     }
 
-    /// Replaces the advertised capability tag set.
+    /// Replaces the static capability tag set and refreshes the effective capability view.
     pub fn set_capabilities(&mut self, capabilities: BTreeSet<CapabilityTag>) {
-        self.capabilities = capabilities;
+        self.static_capabilities = capabilities;
+        self.recompute_effective_capabilities();
+    }
+
+    /// Returns the node's auto-probed [`CapabilitySnapshot`].
+    #[must_use]
+    pub const fn capability_snapshot(&self) -> &CapabilitySnapshot {
+        &self.capability_snapshot
+    }
+
+    /// Returns the node's denied (`never`) capability tags.
+    #[must_use]
+    pub const fn never_capabilities(&self) -> &BTreeSet<CapabilityTag> {
+        &self.never_capabilities
+    }
+
+    /// Replaces the node's denied (`never`) capability tags and refreshes effective capabilities.
+    pub fn set_never_capabilities(&mut self, never: BTreeSet<CapabilityTag>) {
+        self.never_capabilities = never;
+        self.recompute_effective_capabilities();
+    }
+
+    /// Ingests auto-probed capability reports and refreshes effective capabilities.
+    pub fn record_capability_probes(&mut self, probes: impl IntoIterator<Item = CapabilityProbe>) {
+        self.capability_snapshot.apply_probes(probes);
+        self.recompute_effective_capabilities();
+    }
+
+    /// Records an OS memory-pressure observation and returns the updated cooldown gate status.
+    pub fn observe_memory_pressure(
+        &mut self,
+        now_ms: u64,
+        os_critical: bool,
+        mem_psi_full: Option<f64>,
+    ) -> MemoryPressureStatus {
+        self.memory_pressure_gate
+            .observe(now_ms, os_critical, mem_psi_full)
+    }
+
+    /// Returns the current OS memory-pressure gate status at `now_ms`.
+    #[must_use]
+    pub fn memory_pressure_status(&self, now_ms: u64) -> MemoryPressureStatus {
+        self.memory_pressure_gate.status(now_ms)
+    }
+
+    fn recompute_effective_capabilities(&mut self) {
+        let mut merged = self
+            .capability_snapshot
+            .effective_capabilities(&self.never_capabilities);
+        for tag in &self.static_capabilities {
+            if !self.never_capabilities.contains(tag)
+                && self.capability_snapshot.get(tag).is_none_or(|p| p.ok)
+            {
+                merged.insert(tag.clone());
+            }
+        }
+        self.capabilities = merged;
     }
 
     /// Returns the node's current [`NodeState`].
@@ -642,5 +718,48 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn node_record_merges_probed_capabilities_respects_never_and_tracks_pressure_gate() {
+        let mut node = mk_node("node-caps");
+        let browser = CapabilityTag::new("browser").unwrap();
+        let gpu = CapabilityTag::new("gpu").unwrap();
+        let linux = CapabilityTag::new("linux").unwrap();
+
+        node.record_capability_probes([
+            CapabilityProbe::new(browser.clone(), true, "chromium ok", 1_000),
+            CapabilityProbe::new(gpu.clone(), true, "rtx 4070", 1_000),
+        ]);
+        assert!(node.capabilities().contains(&linux));
+        assert!(node.capabilities().contains(&browser));
+        assert!(node.capabilities().contains(&gpu));
+
+        // Denying `gpu` removes it from effective capabilities.
+        node.set_never_capabilities(BTreeSet::from([gpu.clone()]));
+        assert!(!node.capabilities().contains(&gpu));
+        assert!(node.capabilities().contains(&browser));
+
+        // Losing `browser` removes it and latches drift.
+        node.record_capability_probes([CapabilityProbe::new(
+            browser.clone(),
+            false,
+            "missing executable",
+            5_000,
+        )]);
+        assert!(!node.capabilities().contains(&browser));
+        assert_eq!(
+            node.capability_snapshot()
+                .lost_capabilities(node.never_capabilities())
+                .len(),
+            1
+        );
+
+        // Memory pressure gate blocks for 5 min.
+        let gate = node.observe_memory_pressure(10_000, true, None);
+        assert!(gate.blocked);
+        assert_eq!(gate.until_ms, Some(310_000));
+        assert!(node.memory_pressure_status(200_000).blocked);
+        assert!(!node.memory_pressure_status(310_000).blocked);
     }
 }
