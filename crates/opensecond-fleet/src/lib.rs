@@ -98,6 +98,7 @@
 //!   clean domain handoff into `opensecond-durable` lease reclamation.
 
 pub mod admission;
+pub mod capabilities;
 pub mod error;
 pub mod id;
 pub mod lifecycle;
@@ -106,7 +107,15 @@ pub mod placement;
 pub mod reconnect;
 pub mod telemetry;
 
-pub use admission::{AdmissionState, HysteresisThresholds, PressureReason, evaluate_admission};
+pub use admission::{
+    AdmissionState, DEFAULT_MEMORY_PRESSURE_COOLDOWN_MS, DEFAULT_MEMORY_PRESSURE_PSI_FULL,
+    HungRunSignal, HysteresisThresholds, MemoryPressureGate, MemoryPressureStatus, PressureReason,
+    evaluate_admission, evaluate_hung_run,
+};
+pub use capabilities::{
+    CapabilityProbe, CapabilitySnapshot, CapabilityState, LostCapability,
+    MAX_CAPABILITY_REASON_CHARS, truncate_capability_reason,
+};
 pub use error::{ConfigError, FleetError, IdError, LifecycleError, PlacementError};
 pub use id::{CONTENT_DIGEST_TAG, CapabilityTag, ContentDigest, ID_MAX_LEN, NodeId, WorkloadId};
 pub use lifecycle::{AdminMode, FleetEvent, NodeRecord, NodeState, reconcile_node};

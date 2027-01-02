@@ -412,6 +412,195 @@ const fn u64_to_f64(value: u64) -> f64 {
     value as f64
 }
 
+/// Default cooldown window (5 minutes) after an OS memory-pressure hard-gate triggers.
+pub const DEFAULT_MEMORY_PRESSURE_COOLDOWN_MS: u64 = 300_000;
+
+/// Default Linux `/proc/pressure/memory` `full` 60-second stall ratio (`0.10` = 10%) that latches
+/// the hard memory-pressure gate.
+pub const DEFAULT_MEMORY_PRESSURE_PSI_FULL: f64 = 0.10;
+
+/// Current evaluation result of a [`MemoryPressureGate`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPressureStatus {
+    /// Whether new work admission is currently blocked due to memory pressure.
+    pub blocked: bool,
+    /// Earliest timestamp in milliseconds when the cooldown window expires, if blocked.
+    pub until_ms: Option<u64>,
+    /// Human-readable reason for the active memory-pressure hold.
+    pub reason: Option<String>,
+}
+
+/// Cooldown-latched OS memory-pressure hard gate.
+///
+/// Whenever a host reports OS-level critical memory pressure (for example macOS `critical`
+/// pressure) or Linux `/proc/pressure/memory` `full` stall ratio `>= psi_full_threshold`, the
+/// gate blocks new workload starts for `cooldown_ms` after the latest critical observation so
+/// flapping hosts do not admit new jobs between spikes. Existing runs continue unaffected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemoryPressureGate {
+    cooldown_ms: u64,
+    psi_full_threshold: f64,
+    #[serde(default)]
+    last_critical_ms: Option<u64>,
+    #[serde(default)]
+    last_reason: Option<String>,
+}
+
+impl Default for MemoryPressureGate {
+    fn default() -> Self {
+        Self {
+            cooldown_ms: DEFAULT_MEMORY_PRESSURE_COOLDOWN_MS,
+            psi_full_threshold: DEFAULT_MEMORY_PRESSURE_PSI_FULL,
+            last_critical_ms: None,
+            last_reason: None,
+        }
+    }
+}
+
+impl MemoryPressureGate {
+    /// Creates a [`MemoryPressureGate`] with explicit cooldown duration and Linux PSI `full`
+    /// stall ratio threshold (`(0.0, 1.0]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if `cooldown_ms == 0` or `psi_full_threshold` is not finite or
+    /// outside `(0.0, 1.0]`.
+    pub fn new(cooldown_ms: u64, psi_full_threshold: f64) -> Result<Self, ConfigError> {
+        if cooldown_ms == 0 {
+            return Err(ConfigError::OutOfRange {
+                name: "cooldown_ms",
+                expected: "> 0",
+            });
+        }
+        if !psi_full_threshold.is_finite() {
+            return Err(ConfigError::NonFiniteParameter {
+                name: "psi_full_threshold",
+            });
+        }
+        if !(0.0 < psi_full_threshold && psi_full_threshold <= 1.0) {
+            return Err(ConfigError::OutOfRange {
+                name: "psi_full_threshold",
+                expected: "(0.0, 1.0]",
+            });
+        }
+        Ok(Self {
+            cooldown_ms,
+            psi_full_threshold,
+            last_critical_ms: None,
+            last_reason: None,
+        })
+    }
+
+    /// Configured cooldown window in milliseconds.
+    #[must_use]
+    pub const fn cooldown_ms(&self) -> u64 {
+        self.cooldown_ms
+    }
+
+    /// Configured Linux memory PSI `full` threshold in `(0.0, 1.0]`.
+    #[must_use]
+    pub const fn psi_full_threshold(&self) -> f64 {
+        self.psi_full_threshold
+    }
+
+    /// Records a host memory-pressure observation at `now_ms` and returns the resulting gate
+    /// status.
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        os_critical: bool,
+        mem_psi_full: Option<f64>,
+    ) -> MemoryPressureStatus {
+        let psi_triggered = mem_psi_full
+            .filter(|v| v.is_finite())
+            .is_some_and(|v| v >= self.psi_full_threshold);
+
+        if os_critical || psi_triggered {
+            let reason = match (os_critical, mem_psi_full.filter(|_| psi_triggered)) {
+                (true, Some(psi)) => format!(
+                    "short of memory (OS pressure critical; PSI full {:.0}%)",
+                    psi * 100.0
+                ),
+                (true, None) => "short of memory (OS memory pressure critical)".to_owned(),
+                (false, Some(psi)) => format!(
+                    "short of memory (Linux memory PSI full {:.0}% >= {:.0}%)",
+                    psi * 100.0,
+                    self.psi_full_threshold * 100.0
+                ),
+                (false, None) => "short of memory".to_owned(),
+            };
+            let next_critical = self
+                .last_critical_ms
+                .map_or(now_ms, |prev| prev.max(now_ms));
+            self.last_critical_ms = Some(next_critical);
+            self.last_reason = Some(reason);
+        }
+
+        self.status(now_ms)
+    }
+
+    /// Evaluates whether the gate is currently blocking new work at `now_ms`.
+    #[must_use]
+    pub fn status(&self, now_ms: u64) -> MemoryPressureStatus {
+        let Some(last) = self.last_critical_ms else {
+            return MemoryPressureStatus::default();
+        };
+        let until_ms = last.saturating_add(self.cooldown_ms);
+        if now_ms < until_ms {
+            MemoryPressureStatus {
+                blocked: true,
+                until_ms: Some(until_ms),
+                reason: self.last_reason.clone(),
+            }
+        } else {
+            MemoryPressureStatus::default()
+        }
+    }
+
+    /// Clears any latched cooldown state.
+    pub fn clear(&mut self) {
+        self.last_critical_ms = None;
+        self.last_reason = None;
+    }
+}
+
+/// Advisory warning emitted when an active workload uses near-zero CPU past its expected idle
+/// window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HungRunSignal {
+    /// Identifier of the suspected hung run.
+    pub run_id: String,
+    /// Timestamp in milliseconds when continuous near-idle behavior began.
+    pub no_cpu_since_ms: u64,
+    /// Idle duration threshold in milliseconds that was exceeded.
+    pub threshold_ms: u64,
+}
+
+/// Evaluates whether a running workload has been near-idle longer than `threshold_ms` at
+/// `now_ms`.
+#[must_use]
+pub fn evaluate_hung_run(
+    run_id: &str,
+    idle_since_ms: Option<u64>,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> Option<HungRunSignal> {
+    let since = idle_since_ms?;
+    if threshold_ms == 0 {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(since);
+    if elapsed >= threshold_ms {
+        Some(HungRunSignal {
+            run_id: run_id.to_owned(),
+            no_cpu_since_ms: since,
+            threshold_ms,
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +673,43 @@ mod tests {
         .unwrap();
         state = evaluate_admission(&state, &ewma, &thresholds).unwrap();
         assert_eq!(state, AdmissionState::Admit);
+    }
+
+    #[test]
+    fn memory_pressure_gate_latches_cooldown_extends_on_flap_and_clears_after_window() {
+        let mut gate = MemoryPressureGate::default();
+        assert!(!gate.status(1_000).blocked);
+
+        // Below PSI threshold (0.09 < 0.10) does not latch.
+        let s0 = gate.observe(1_000, false, Some(0.09));
+        assert!(!s0.blocked);
+
+        // PSI >= 0.10 latches 5-minute cooldown until 301_000.
+        let s1 = gate.observe(1_000, false, Some(0.12));
+        assert!(s1.blocked);
+        assert_eq!(s1.until_ms, Some(301_000));
+
+        // Normal sample inside window keeps cooldown latched.
+        let s2 = gate.observe(100_000, false, Some(0.0));
+        assert!(s2.blocked);
+        assert_eq!(s2.until_ms, Some(301_000));
+
+        // Flapping OS critical at 200_000 extends cooldown to 500_000.
+        let s3 = gate.observe(200_000, true, None);
+        assert!(s3.blocked);
+        assert_eq!(s3.until_ms, Some(500_000));
+
+        // At 500_000 cooldown expires.
+        assert!(!gate.status(500_000).blocked);
+    }
+
+    #[test]
+    fn evaluate_hung_run_triggers_at_threshold_only() {
+        assert!(evaluate_hung_run("run-1", None, 100_000, 60_000).is_none());
+        assert!(evaluate_hung_run("run-1", Some(50_000), 109_999, 60_000).is_none());
+        let sig = evaluate_hung_run("run-1", Some(50_000), 110_000, 60_000).unwrap();
+        assert_eq!(sig.run_id, "run-1");
+        assert_eq!(sig.no_cpu_since_ms, 50_000);
+        assert_eq!(sig.threshold_ms, 60_000);
     }
 }
